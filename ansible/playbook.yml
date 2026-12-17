@@ -167,6 +167,17 @@
         pppoe_eth_mtu: 1508
         pppoe_ppp_mtu: 1500
       register: pppoe
+    - name: Install IPv6 default route when PPP IPv6 comes up
+      ansible.builtin.copy:
+        dest: /etc/ppp/ipv6-up.d/20-default-route.sh
+        owner: root
+        group: root
+        mode: '0755'
+        content: |
+          #!/bin/sh
+          # The ISP delegates a prefix but does not always advertise a router.
+          [ "$1" = "ppp0" ] || exit 0
+          /sbin/ip -6 route replace default dev "$1" metric 1024
     - name: Restart pppoe service
       ansible.builtin.systemd:
         state: restarted
