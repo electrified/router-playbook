@@ -3,6 +3,8 @@
   become: true
   vars:
     created_username: ed2
+    # Update this address if the ISP changes the delegated LAN prefix.
+    zoomer_bittorrent_ipv6: "2a07:244:42:f101:e3e4:e2ed:810e:82aa"
   tasks:
     - name: Setup passwordless sudo
       lineinfile:
@@ -58,22 +60,6 @@
     # disable network manager
     # add wifi config for raspberry pi 4
     # ensure resovle-conf is OK
-    - name: Reset Debian apt sources to bullseye
-      copy:
-        dest: /etc/apt/sources.list
-        content: |
-          deb http://deb.debian.org/debian bullseye main contrib non-free
-          deb http://deb.debian.org/debian bullseye-updates main contrib non-free
-          deb http://security.debian.org/debian-security bullseye-security main contrib non-free
-        backup: true
-
-    - name: Remove stale Debian apt source fragments
-      ansible.builtin.shell: |
-        find /etc/apt/sources.list.d -maxdepth 1 -type f \( -name '*.list' -o -name '*.sources' \) -print0 |
-        xargs -0 grep -lE 'deb\.debian\.org/debian(.*(testing|bullseye-backports|unstable|sid|bookworm|trixie|forky)|/testing)|deb\.debian\.org/debian-security.*testing' 2>/dev/null |
-        xargs -r rm -f
-      changed_when: false
-
     - name: Remove system packages
       apt:
         state: absent
@@ -122,20 +108,35 @@
           # auto wan
           # allow-hotplug wan
           # iface wan inet dhcp
+    - name: Install PPP and IPv6 router solicitation tool
+      ansible.builtin.apt:
+        name:
+          - ppp
+          - ndisc6
+        state: present
+        install_recommends: false
+      tags: ipv6-default-route
     - name: "Setup dhcpcd config"
       copy:
         src: templates/dhcpcd.conf
         dest: "/etc/dhcpcd.conf"
         backup: yes
+      notify: Restart dhcpcd
+      tags: ipv6-default-route
     - name: Include the oefenweb.dnsmasq role
       include_role:
         name: oefenweb.dnsmasq
+        apply:
+          tags: router-maintenance
+      tags: router-maintenance
       vars:
+        apt_install_state: present
         dnsmasq_dnsmasq_d_files_present:
           lan-setup:
             - |
               listen-address=::1,127.0.0.1,192.168.1.1,192.168.2.1
-              interface=lan1, lan2
+              interface=lan1
+              interface=lan2
               dhcp-range=lan1,192.168.1.10,192.168.1.150,255.255.255.0,12h
               dhcp-range=lan2,192.168.2.10,192.168.2.150,255.255.255.0,12h
               dhcp-host=8e:94:ff:8e:5c:47,192.168.1.18,zoomer-w,30d
@@ -144,8 +145,6 @@
               dhcp-host=00:47:43:61:01:29,192.168.1.7,amiga,30d
               # dhcp-host=70:c9:4e:87:3e:5d,192.168.1.19,orinoco-w,30d
               # dhcp-host=2c:fd:a1:59:7a:62,192.168.1.29,orinoco-areion,30d
-              dhcp-option=option:router,192.168.1.1
-              dhcp-option=6,192.168.1.1
               dhcp-authoritative
               domain-needed
               bogus-priv
@@ -156,34 +155,35 @@
               cache-size=10000
               no-negcache
               server=/cluster.badgerfields.internal/192.168.1.9
+    - name: Configure IPv6 default routes when PPP IPv6 comes up
+      ansible.builtin.copy:
+        dest: /etc/ppp/ipv6-up.d/20-default-route
+        owner: root
+        group: root
+        mode: '0755'
+        content: |
+          #!/bin/sh
+          [ "$1" = "ppp0" ] || exit 0
+          set -e
+          ip -6 route replace default dev "$1" proto static metric 4096
+          sysctl -q -w "net.ipv6.conf.$1.accept_ra=2"
+          # Ask the ISP to advertise a route now that the kernel accepts it.
+          rdisc6 -1 -q "$1" >/dev/null || [ "$?" -eq 2 ]
+      tags: ipv6-default-route
     - name: Include the ansible_role_pppoe role
       include_role:
         name: rivimey.ansible_role_pppoe
+        apply:
+          notify: Restart PPPoE after configuration changes
       vars:
+        # The Galaxy role still reads the legacy top-level variable.
+        ansible_os_family: "{{ ansible_facts['os_family'] }}"
         pppoe_eth_dev: wan
         pppoe_client_user: "{{pppoe_client_user}}"
         pppoe_client_password: "{{pppoe_client_password}}"
         pppoe_boost_mtu: true
         pppoe_eth_mtu: 1508
         pppoe_ppp_mtu: 1500
-      register: pppoe
-    - name: Install IPv6 default route when PPP IPv6 comes up
-      ansible.builtin.copy:
-        dest: /etc/ppp/ipv6-up.d/20-default-route.sh
-        owner: root
-        group: root
-        mode: '0755'
-        content: |
-          #!/bin/sh
-          # The ISP delegates a prefix but does not always advertise a router.
-          [ "$1" = "ppp0" ] || exit 0
-          /sbin/ip -6 route replace default dev "$1" metric 1024
-    - name: Restart pppoe service
-      ansible.builtin.systemd:
-        state: restarted
-        daemon_reload: true
-        name: pppoe
-      when: pppoe.changed
     - name: firewall - add lan1
       ansible.posix.firewalld:
         zone: internal
@@ -253,16 +253,44 @@
             proto: tcp
             toaddr: 192.168.1.8
             toport: 62348
-    # - name: firewall - port forward ssh port to zoomer tcp
-    #   ansible.posix.firewalld:
-    #     zone: external
-    #     state: enabled
-    #     permanent: yes
-    #     port_forward:
-    #       - port: 62123
-    #         proto: tcp
-    #         toaddr: 192.168.1.8
-    #         toport: 22
+    - name: firewall - allow inbound BitTorrent over IPv6 to zoomer
+      ansible.builtin.copy:
+        dest: /etc/firewalld/policies/zoomer-bittorrent.xml
+        owner: root
+        group: root
+        mode: '0644'
+        content: |
+          <?xml version="1.0" encoding="utf-8"?>
+          <policy target="CONTINUE" priority="-10">
+            <ingress-zone name="external"/>
+            <egress-zone name="internal"/>
+            <rule family="ipv6">
+              <destination address="{{ zoomer_bittorrent_ipv6 }}/128"/>
+              <port port="62348" protocol="tcp"/>
+              <accept/>
+            </rule>
+            <rule family="ipv6">
+              <destination address="{{ zoomer_bittorrent_ipv6 }}/128"/>
+              <port port="62348" protocol="udp"/>
+              <accept/>
+            </rule>
+          </policy>
+      tags: bittorrent-ipv6
+    - name: firewall - remove obsolete TCP 62123 forwards to zoomer
+      ansible.posix.firewalld:
+        zone: external
+        state: disabled
+        permanent: true
+        immediate: true
+        port_forward:
+          - port: 62123
+            proto: tcp
+            toaddr: 192.168.1.8
+            toport: "{{ item }}"
+      loop:
+        - 22
+        - 443
+      tags: router-maintenance
     - name: firewall - add default drop rule
       ansible.posix.firewalld:
         zone: external
@@ -331,8 +359,13 @@
         - "29812/tcp"
         - "29813/tcp"
         - "29814/tcp"
+    - name: firewall - Validate permanent configuration
+      ansible.builtin.command: /usr/bin/firewall-cmd --check-config
+      changed_when: false
+      tags: bittorrent-ipv6
     - name: firewall - Reload firewalld
       command: /usr/bin/firewall-cmd --reload
+      tags: bittorrent-ipv6
     - name: Pull an image
       containers.podman.podman_image:
         name: docker.io/mbentley/omada-controller:5.14.26.1
@@ -386,9 +419,10 @@
       ansible.builtin.systemd:
         daemon_reload: true
         name: container-omada-controller
-        # enabled: no
-        # masked: yes
+        enabled: true
+        masked: false
         state: started
+      tags: router-maintenance
     - name: "Setup radvd config"
       copy:
         src: templates/radvd.conf
@@ -407,3 +441,13 @@
       vars:
         journald_persistent: false
         journald_max_disk_size: 300
+  handlers:
+    - name: Restart dhcpcd
+      ansible.builtin.systemd:
+        name: dhcpcd
+        state: restarted
+    - name: Restart PPPoE after configuration changes
+      ansible.builtin.systemd:
+        name: pppoe
+        daemon_reload: true
+        state: restarted
